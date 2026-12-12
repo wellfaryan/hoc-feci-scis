@@ -1,0 +1,51 @@
+---
+
+### Core Application Source Code (`src/` and `app.py`)
+
+#### `src/config/settings.py`
+```python
+from __future__ import annotations
+
+MANDATORY_HISTORICAL_COLUMNS: list[str] = [
+    "date",
+    "warehouse",
+    "brand",
+    "channel",
+    "courier",
+    "service_type",
+    "total_order",
+]
+
+DIMENSION_COLUMNS: list[str] = [
+    "warehouse",
+    "brand",
+    "channel",
+    "courier",
+    "service_type",
+]
+
+RAMADAN_PHASES: list[str] = [
+    "Pra-Ramadan",
+    "Ramadan",
+    "Idul Fitri Cut-Off",
+    "Pasca-Ramadan",
+]
+
+SCENARIO_TYPES: list[str] = [
+    "New Product Launch",
+    "Livestream Activity",
+    "New Client Onboarding",
+]
+
+COGS_COMPONENT_COLS: list[str] = [
+    "mp_cost_dl_idl",
+    "rental_cost",
+    "packaging_cost",
+    "depre_cost",
+    "claim_cost",
+]
+
+COLD_START_MIN_DAYS: int = 30
+DEFAULT_RECENCY_WEIGHT: float = 3.0
+DEFAULT_PAYDAY_START: int = 25
+DEFAULT_PAYDAY_END: int = 2
