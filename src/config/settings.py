@@ -44,6 +44,11 @@ DEFAULT_RECENCY_WEIGHT: float = 3.0
 DEFAULT_PAYDAY_START: int = 25
 DEFAULT_PAYDAY_END: int = 2
 
-MIN_FORECAST_DAYS: int = 7
-DEFAULT_FORECAST_DAYS: int = 365
-MAX_FORECAST_DAYS: int = 400
+
+FORECAST_HORIZON_PRESETS: dict[str, int] = {
+    "30 Days (Monthly Ops)": 30,
+    "90 Days (Quarterly Plan)": 90,
+    "180 Days (Semester Plan)": 180,
+    "365 Days (Full Year 2027)": 365,
+    "Custom Days": 0,
+}
