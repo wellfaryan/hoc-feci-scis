@@ -1,5 +1,3 @@
----
-
 ### Core Application Source Code (`src/` and `app.py`)
 
 #### `src/config/settings.py`
