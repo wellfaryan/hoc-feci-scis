@@ -1,7 +1,7 @@
 ### Core Application Source Code (`src/` and `app.py`)
 
 #### `src/config/settings.py`
-```python
+python
 from __future__ import annotations
 
 MANDATORY_HISTORICAL_COLUMNS: list[str] = [
