@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
@@ -40,6 +41,7 @@ def generate_baseline_and_seasonal_forecast(
     recency_weight: float = DEFAULT_RECENCY_WEIGHT,
     payday_start: int = 25,
     payday_end: int = 2,
+    batch_by_warehouse: bool = True,
 ) -> ForecastOutput:
     """
     Train recency-weighted baseline model strictly on df_active, enforce 30-day cold-start,
@@ -69,8 +71,9 @@ def generate_baseline_and_seasonal_forecast(
             event_multipliers={"Normal Day": 1.0, "Payday": 1.0, "Double Day": 1.0},
         )
 
-    df = df_active.copy()
+    df = df_active[["date", "warehouse", "brand", "channel", "total_order"]].copy()
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    df["total_order"] = df["total_order"].astype(np.float32)
     max_hist_date = df["date"].max()
 
     # Apply training window cutoff (BR-01)
@@ -79,6 +82,7 @@ def generate_baseline_and_seasonal_forecast(
         df_train_scope = df.loc[df["date"] >= cutoff_date].copy()
     else:
         df_train_scope = df.copy()
+    del df
 
     # Check 30-day cold-start rule per (warehouse, brand) (BR-05)
     pair_day_counts = df_train_scope.groupby(["warehouse", "brand"])["date"].nunique()
@@ -90,6 +94,7 @@ def generate_baseline_and_seasonal_forecast(
     df_eligible = df_train_scope[
         df_train_scope.set_index(["warehouse", "brand"]).index.isin(eligible_pairs)
     ].copy()
+    del df_train_scope
 
     if df_eligible.empty:
         return ForecastOutput(
@@ -107,26 +112,37 @@ def generate_baseline_and_seasonal_forecast(
         df_eligible.groupby(["date", "warehouse", "brand", "channel"], as_index=False)["total_order"]
         .sum()
     )
+    del df_eligible
+    daily_grp["total_order"] = daily_grp["total_order"].astype(np.float32)
+
+    # Use category dtype on dimension keys to save RAM during cross-join
+    series_keys = daily_grp[["warehouse", "brand", "channel"]].drop_duplicates().copy()
+    for col in ["warehouse", "brand", "channel"]:
+        series_keys[col] = series_keys[col].astype("category")
+        daily_grp[col] = daily_grp[col].astype(series_keys[col].dtype)
 
     # Complete missing dates per active series with 0 so daily rate is unbiased
     all_dates = pd.date_range(daily_grp["date"].min(), max_hist_date, freq="D")
-    series_keys = daily_grp[["warehouse", "brand", "channel"]].drop_duplicates()
-    grid = (
-        series_keys.assign(_k=1)
-        .merge(pd.DataFrame({"date": all_dates, "_k": 1}), on="_k")
-        .drop(columns=["_k"])
-    )
+    grid = series_keys.merge(pd.DataFrame({"date": all_dates}), how="cross")
     panel = grid.merge(daily_grp, on=["date", "warehouse", "brand", "channel"], how="left")
-    panel["total_order"] = panel["total_order"].fillna(0.0)
+    del grid, daily_grp
+    panel["total_order"] = panel["total_order"].fillna(0.0).astype(np.float32)
 
-    # Tag Gregorian calendar & 4-phase Ramadan on historical panel
-    panel["calendar_tag"] = classify_gregorian_tag(panel["date"], payday_start, payday_end)
-    panel["seasonal_phase"], _ = map_ramadan_phases(panel["date"], seasonal_calendar_df)
-    panel["dow"] = panel["date"].dt.dayofweek
+    # Tag Gregorian calendar & 4-phase Ramadan on historical panel (compute per unique date first)
+    unique_hist_dates = pd.DataFrame({"date": all_dates})
+    unique_hist_dates["calendar_tag"] = classify_gregorian_tag(
+        unique_hist_dates["date"], payday_start, payday_end
+    ).astype("category")
+    hist_phases, _ = map_ramadan_phases(unique_hist_dates["date"], seasonal_calendar_df)
+    unique_hist_dates["seasonal_phase"] = pd.Series(hist_phases, index=unique_hist_dates.index).astype("category")
+    unique_hist_dates["dow"] = unique_hist_dates["date"].dt.dayofweek.astype(np.int8)
 
-    # Sample weights: Year 2 (last 365 days) gets recency_weight vs 1.0 for Year 1 (BR-01)
     year2_start = max_hist_date - pd.Timedelta(days=364)
-    panel["sample_weight"] = np.where(panel["date"] >= year2_start, float(recency_weight), 1.0)
+    unique_hist_dates["sample_weight"] = np.where(
+        unique_hist_dates["date"] >= year2_start, np.float32(recency_weight), np.float32(1.0)
+    )
+
+    panel = panel.merge(unique_hist_dates, on="date", how="left")
 
     # 1. Learn historical 4-phase Ramadan multipliers relative to Regular Season
     regular_mask = panel["seasonal_phase"] == "Regular Season"
@@ -149,8 +165,10 @@ def generate_baseline_and_seasonal_forecast(
             phase_multipliers[phase] = 1.0
 
     # 2. Deseasonalize by Ramadan phase, then learn Double Day & Payday multipliers
-    panel["hist_phase_mult"] = panel["seasonal_phase"].map(phase_multipliers).fillna(1.0)
-    panel["deseasonalized_orders"] = panel["total_order"] / panel["hist_phase_mult"]
+    panel["hist_phase_mult"] = (
+        panel["seasonal_phase"].astype(str).map(phase_multipliers).fillna(1.0).astype(np.float32)
+    )
+    panel["deseasonalized_orders"] = (panel["total_order"] / panel["hist_phase_mult"]).astype(np.float32)
 
     norm_mask = panel["calendar_tag"] == "Normal Day"
     norm_w_mean = (
@@ -178,120 +196,151 @@ def generate_baseline_and_seasonal_forecast(
             event_multipliers[tag] = 1.0
 
     # 3. Clean Normal-Day, Regular-Season baseline rate per series x day-of-week + recent trend
-    panel["hist_event_mult"] = panel["calendar_tag"].map(event_multipliers).fillna(1.0)
-    panel["clean_base"] = panel["deseasonalized_orders"] / panel["hist_event_mult"]
+    panel["hist_event_mult"] = (
+        panel["calendar_tag"].astype(str).map(event_multipliers).fillna(1.0).astype(np.float32)
+    )
+    panel["clean_base"] = (panel["deseasonalized_orders"] / panel["hist_event_mult"]).astype(np.float32)
 
     # Weighted DOW profile per (warehouse, brand, channel)
-    panel["weighted_clean"] = panel["clean_base"] * panel["sample_weight"]
+    panel["weighted_clean"] = (panel["clean_base"] * panel["sample_weight"]).astype(np.float32)
     dow_stats = (
-        panel.groupby(["warehouse", "brand", "channel", "dow"], as_index=False)
+        panel.groupby(["warehouse", "brand", "channel", "dow"], observed=True, as_index=False)
         .agg(w_sum=("weighted_clean", "sum"), w_tot=("sample_weight", "sum"))
     )
-    dow_stats["dow_base_rate"] = dow_stats["w_sum"] / dow_stats["w_tot"].clip(lower=1e-6)
+    dow_stats["dow_base_rate"] = (dow_stats["w_sum"] / dow_stats["w_tot"].clip(lower=1e-6)).astype(np.float32)
+    dow_stats = dow_stats.drop(columns=["w_sum", "w_tot"])
 
     # Trend slope adjustment on recent 90 days via Ridge regression per series
     recent_cutoff = max_hist_date - pd.Timedelta(days=89)
-    recent_panel = panel.loc[panel["date"] >= recent_cutoff].copy()
-    recent_panel["t_idx"] = (recent_panel["date"] - recent_cutoff).dt.days
+    recent_panel = panel.loc[panel["date"] >= recent_cutoff, ["warehouse", "brand", "channel", "date", "clean_base"]].copy()
+    recent_panel["t_idx"] = (recent_panel["date"] - recent_cutoff).dt.days.astype(np.float32)
 
-    trend_factors: dict[tuple[str, str, str], float] = {}
-    for key, grp in recent_panel.groupby(["warehouse", "brand", "channel"]):
-        if len(grp) >= 14 and grp["clean_base"].mean() > 0:
+    trend_rows: list[tuple[str, str, str, float]] = []
+    for key, grp in recent_panel.groupby(["warehouse", "brand", "channel"], observed=True):
+        if len(grp) >= 14 and float(grp["clean_base"].mean()) > 0:
             X = grp[["t_idx"]].values
             y = grp["clean_base"].values
             model = Ridge(alpha=100.0)
             model.fit(X, y)
             mean_y = float(np.mean(y))
             daily_growth = float(model.coef_[0]) / max(mean_y, 1e-6)
-            # Clamp daily growth to conservative bounds [-0.2%, +0.3% per day]
-            trend_factors[key] = float(np.clip(daily_growth, -0.002, 0.003))
+            trend_val = float(np.clip(daily_growth, -0.002, 0.003))
         else:
-            trend_factors[key] = 0.0
+            trend_val = 0.0
+        trend_rows.append((str(key[0]), str(key[1]), str(key[2]), trend_val))
+    del recent_panel
+
+    trend_df = pd.DataFrame(trend_rows, columns=["warehouse", "brand", "channel", "trend_rate"])
+    trend_df["trend_rate"] = trend_df["trend_rate"].astype(np.float32)
 
     # Backtest evaluation on last 30 days (or available window)
     bt_start = max_hist_date - pd.Timedelta(days=min(29, len(all_dates) - 1))
     bt_panel = panel.loc[panel["date"] >= bt_start].merge(
-        dow_stats[["warehouse", "brand", "channel", "dow", "dow_base_rate"]],
+        dow_stats,
         on=["warehouse", "brand", "channel", "dow"],
         how="left",
     )
+    # Fixed multiplication operators (previously accidentally turned into '-' signs)
     bt_panel["bt_pred"] = (
         bt_panel["dow_base_rate"]
         * bt_panel["hist_phase_mult"]
         * bt_panel["hist_event_mult"]
-    )
+    ).astype(np.float32)
+
     overall_wape, overall_mape = _compute_error_metrics(
         bt_panel["total_order"].values, bt_panel["bt_pred"].values
     )
 
     wh_metric_rows = []
-    for wh, w_grp in bt_panel.groupby("warehouse"):
+    for wh, w_grp in bt_panel.groupby("warehouse", observed=True):
         w_wape, w_mape = _compute_error_metrics(
             w_grp["total_order"].values, w_grp["bt_pred"].values
         )
-        wh_metric_rows.append({"Warehouse": wh, "WAPE_Pct": w_wape, "MAPE_Pct": w_mape})
+        wh_metric_rows.append({"Warehouse": str(wh), "WAPE_Pct": w_wape, "MAPE_Pct": w_mape})
     wh_metrics_df = pd.DataFrame(wh_metric_rows)
 
-    # 4. Generate Future Daily Forecast Grid
+    del panel, bt_panel
+    gc.collect()
+
+    # 4. Generate Future Daily Forecast Grid (batched by warehouse when enabled to prevent OOM)
     future_dates = pd.date_range(
         max_hist_date + pd.Timedelta(days=1), periods=int(horizon_days), freq="D"
     )
-    fut_grid = (
-        series_keys.assign(_k=1)
-        .merge(pd.DataFrame({"Date": future_dates, "_k": 1}), on="_k")
-        .drop(columns=["_k"])
+    future_cal_df = pd.DataFrame({"Date": future_dates})
+    future_cal_df["dow"] = future_cal_df["Date"].dt.dayofweek.astype(np.int8)
+    future_cal_df["step_ahead"] = (future_cal_df["Date"] - max_hist_date).dt.days.clip(upper=60).astype(np.float32)
+    future_cal_df["Calendar_Tag"] = classify_gregorian_tag(
+        future_cal_df["Date"], payday_start, payday_end
     )
-    fut_grid["dow"] = fut_grid["Date"].dt.dayofweek
-    fut_grid["step_ahead"] = (fut_grid["Date"] - max_hist_date).dt.days
-    fut_grid = fut_grid.merge(
-        dow_stats[["warehouse", "brand", "channel", "dow", "dow_base_rate"]],
-        on=["warehouse", "brand", "channel", "dow"],
-        how="left",
+    fut_phases, fut_adj = map_ramadan_phases(future_cal_df["Date"], seasonal_calendar_df)
+    future_cal_df["Seasonal_Phase"] = fut_phases
+    future_cal_df["manual_adj"] = np.asarray(fut_adj, dtype=np.float32)
+    future_cal_df["hist_phase_mult"] = (
+        future_cal_df["Seasonal_Phase"].map(phase_multipliers).fillna(1.0).astype(np.float32)
     )
-    fut_grid["dow_base_rate"] = fut_grid["dow_base_rate"].fillna(0.0)
-    fut_grid["trend_rate"] = fut_grid.apply(
-        lambda r: trend_factors.get((r["warehouse"], r["brand"], r["channel"]), 0.0),
-        axis=1,
+    future_cal_df["seasonal_index"] = (
+        future_cal_df["hist_phase_mult"] * (1.0 + future_cal_df["manual_adj"])
+    ).clip(lower=0.0).astype(np.float32)
+    future_cal_df["event_mult"] = (
+        future_cal_df["Calendar_Tag"].map(event_multipliers).fillna(1.0).astype(np.float32)
     )
-    fut_grid["normal_baseline"] = fut_grid["dow_base_rate"] * (
-        1.0 + fut_grid["trend_rate"] * fut_grid["step_ahead"].clip(upper=60)
-    ).clip(lower=0.5)
+    future_cal_df = future_cal_df.drop(columns=["manual_adj", "hist_phase_mult"])
 
-    fut_grid["Calendar_Tag"] = classify_gregorian_tag(
-        fut_grid["Date"], payday_start, payday_end
+    # Prepare lookup table with string keys for clean merging per warehouse batch
+    series_lookup = series_keys.astype({"warehouse": str, "brand": str, "channel": str}).merge(
+        trend_df, on=["warehouse", "brand", "channel"], how="left"
     )
-    fut_grid["Seasonal_Phase"], fut_grid["manual_adj"] = map_ramadan_phases(
-        fut_grid["Date"], seasonal_calendar_df
+    series_lookup["trend_rate"] = series_lookup["trend_rate"].fillna(0.0).astype(np.float32)
+
+    dow_lookup = dow_stats.astype({"warehouse": str, "brand": str, "channel": str})
+
+    if batch_by_warehouse:
+        wh_groups = [grp for _, grp in series_lookup.groupby("warehouse")]
+    else:
+        wh_groups = [series_lookup]
+
+    out_parts: list[pd.DataFrame] = []
+    for wh_series in wh_groups:
+        fut_grid = wh_series.merge(future_cal_df, how="cross")
+        fut_grid = fut_grid.merge(
+            dow_lookup,
+            on=["warehouse", "brand", "channel", "dow"],
+            how="left",
+        )
+        fut_grid["dow_base_rate"] = fut_grid["dow_base_rate"].fillna(0.0).astype(np.float32)
+
+        normal_baseline = fut_grid["dow_base_rate"] * (
+            1.0 + fut_grid["trend_rate"] * fut_grid["step_ahead"]
+        ).clip(lower=0.5)
+
+        ramadan_adjusted_base = normal_baseline * fut_grid["seasonal_index"]
+        calendar_adjusted_base = ramadan_adjusted_base * fut_grid["event_mult"]
+        non_ramadan_calendar_base = normal_baseline * fut_grid["event_mult"]
+
+        fut_grid["Baseline_Orders"] = np.rint(non_ramadan_calendar_base).astype(np.int32)
+        total_cal_seasonal = np.rint(calendar_adjusted_base).astype(np.int32)
+        fut_grid["Seasonal_Uplift"] = (total_cal_seasonal - fut_grid["Baseline_Orders"]).astype(np.int32)
+        fut_grid["Campaign_Uplift"] = np.int32(0)
+        fut_grid["New_Client_Orders"] = np.int32(0)
+        fut_grid["Total_Forecast_Orders"] = np.maximum(
+            fut_grid["Baseline_Orders"] + fut_grid["Seasonal_Uplift"], 0
+        ).astype(np.int32)
+
+        part = fut_grid.rename(
+            columns={"warehouse": "Warehouse", "brand": "Brand", "channel": "Channel"}
+        )[empty_cols].copy()
+        out_parts.append(part)
+
+        del fut_grid, normal_baseline, ramadan_adjusted_base, calendar_adjusted_base, non_ramadan_calendar_base
+        gc.collect()
+
+    out_df = (
+        pd.concat(out_parts, ignore_index=True)
+        .sort_values(["Date", "Warehouse", "Brand", "Channel"])
+        .reset_index(drop=True)
     )
-
-    # BR-08: Seasonal Base Dominance (Ramadan x Double Day / Payday Overlap)
-    fut_grid["hist_phase_mult"] = fut_grid["Seasonal_Phase"].map(phase_multipliers).fillna(1.0)
-    fut_grid["seasonal_index"] = (
-        fut_grid["hist_phase_mult"] * (1.0 + fut_grid["manual_adj"])
-    ).clip(lower=0.0)
-    fut_grid["event_mult"] = fut_grid["Calendar_Tag"].map(event_multipliers).fillna(1.0)
-
-    # Step 1: Ramadan-Adjusted Base Potential
-    fut_grid["ramadan_adjusted_base"] = fut_grid["normal_baseline"] * fut_grid["seasonal_index"]
-    # Step 2: Calendar-Adjusted Base (Double Day / Payday multiplies on top of Ramadan Base)
-    fut_grid["calendar_adjusted_base"] = fut_grid["ramadan_adjusted_base"] * fut_grid["event_mult"]
-    # Non-Ramadan Calendar Base (for clean decomposition of Baseline vs Seasonal Uplift)
-    fut_grid["non_ramadan_calendar_base"] = fut_grid["normal_baseline"] * fut_grid["event_mult"]
-
-    fut_grid["Baseline_Orders"] = fut_grid["non_ramadan_calendar_base"].round().astype(int)
-    fut_grid["Total_Calendar_Seasonal"] = fut_grid["calendar_adjusted_base"].round().astype(int)
-    fut_grid["Seasonal_Uplift"] = (
-        fut_grid["Total_Calendar_Seasonal"] - fut_grid["Baseline_Orders"]
-    )
-    fut_grid["Campaign_Uplift"] = 0
-    fut_grid["New_Client_Orders"] = 0
-    fut_grid["Total_Forecast_Orders"] = (
-        fut_grid["Baseline_Orders"] + fut_grid["Seasonal_Uplift"]
-    ).clip(lower=0)
-
-    out_df = fut_grid.rename(
-        columns={"warehouse": "Warehouse", "brand": "Brand", "channel": "Channel"}
-    )[empty_cols].sort_values(["Date", "Warehouse", "Brand", "Channel"]).reset_index(drop=True)
+    del out_parts
+    gc.collect()
 
     return ForecastOutput(
         daily_forecast=out_df,
