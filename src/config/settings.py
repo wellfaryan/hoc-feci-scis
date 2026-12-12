@@ -2,7 +2,7 @@
 
 #### `src/config/settings.py`
 python
-from __future__ import annotations
+from future import annotations
 
 MANDATORY_HISTORICAL_COLUMNS: list[str] = [
     "date",
