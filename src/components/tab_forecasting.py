@@ -4,7 +4,15 @@ import pandas as pd
 import streamlit as st
 
 from src.business_logic.forecaster import generate_baseline_and_seasonal_forecast
-from src.config.settings import DEFAULT_PAYDAY_END, DEFAULT_PAYDAY_START, DEFAULT_RECENCY_WEIGHT, RAMADAN_PHASES
+from src.config.settings import (
+    DEFAULT_FORECAST_DAYS,
+    DEFAULT_PAYDAY_END,
+    DEFAULT_PAYDAY_START,
+    DEFAULT_RECENCY_WEIGHT,
+    MAX_FORECAST_DAYS,
+    MIN_FORECAST_DAYS,
+    RAMADAN_PHASES,
+)
 from src.services.benchmark_assistant import get_advisory_market_benchmarks
 
 
@@ -17,16 +25,32 @@ def render_tab_forecasting() -> None:
         return
 
     c1, c2, c3, c4 = st.columns(4)
-    horizon_days = c1.number_input("Forecast Horizon (Days)", min_value=7, max_value=180, value=30, step=1)
+    horizon_days = c1.number_input(
+        "Forecast Horizon (Days)",
+        min_value=MIN_FORECAST_DAYS,
+        max_value=MAX_FORECAST_DAYS,
+        value=DEFAULT_FORECAST_DAYS,
+        step=1,
+        help="Use 365 for a full-year projection (e.g., Full Year 2027).",
+    )
     training_window = c2.selectbox(
         "Training Window (BR-01)",
         ["24-Month Recency Weighted", "Last 12 Months"],
+        help="Use 24-Month Recency Weighted when forecasting a full 365-day annual cycle.",
     )
     recency_weight = c3.number_input(
-        "Year 2 Recency Weight", min_value=1.0, max_value=10.0, value=DEFAULT_RECENCY_WEIGHT, step=0.5
+        "Year 2 Recency Weight",
+        min_value=1.0,
+        max_value=10.0,
+        value=DEFAULT_RECENCY_WEIGHT,
+        step=0.5,
     )
-    payday_start = c4.number_input("Payday Start Day", min_value=1, max_value=31, value=DEFAULT_PAYDAY_START)
-    payday_end = st.number_input("Payday End Day", min_value=1, max_value=28, value=DEFAULT_PAYDAY_END)
+    payday_start = c4.number_input(
+        "Payday Start Day", min_value=1, max_value=31, value=DEFAULT_PAYDAY_START
+    )
+    payday_end = st.number_input(
+        "Payday End Day", min_value=1, max_value=28, value=DEFAULT_PAYDAY_END
+    )
 
     st.session_state["payday_start"] = int(payday_start)
     st.session_state["payday_end"] = int(payday_end)
@@ -34,7 +58,8 @@ def render_tab_forecasting() -> None:
     st.markdown("### 4-Phase Ramadan & Idul Fitri Seasonal Calendar (`BR-07`, `BR-08`)")
     st.caption(
         "When `Double Day` or `Payday` falls inside a Ramadan phase, campaign uplift multiplies "
-        "on top of the Ramadan-Adjusted Base rather than a Normal Day baseline."
+        "on top of the Ramadan-Adjusted Base rather than a Normal Day baseline. "
+        "Ensure both historical years and target forecast year (e.g., 2027) are listed."
     )
     default_cal = st.session_state.get(
         "seasonal_calendar_df",
@@ -54,12 +79,22 @@ def render_tab_forecasting() -> None:
         num_rows="dynamic",
         use_container_width=True,
         column_config={
+            "year": st.column_config.NumberColumn(
+                "Year", min_value=2020, max_value=2035, step=1, format="%d", required=True
+            ),
             "seasonal_phase": st.column_config.SelectboxColumn(
                 "Seasonal Phase", options=RAMADAN_PHASES, required=True
             ),
-            "manual_uplift_adj_pct": st.column_config.NumberColumn(
-                "Manual Uplift Adj (e.g. 0.05 = +5%)", step=0.01, format="%.2f"
+            "start_date": st.column_config.DateColumn(
+                "Start Date", format="YYYY-MM-DD", required=True
             ),
+            "end_date": st.column_config.DateColumn(
+                "End Date", format="YYYY-MM-DD", required=True
+            ),
+            "manual_uplift_adj_pct": st.column_config.NumberColumn(
+                "Manual Uplift Adj (e.g. 0.05 = +5%)", step=0.01, format="%.2f", default=0.0
+            ),
+            "market_benchmark_note": st.column_config.TextColumn("Market Benchmark Note"),
         },
         key="seasonal_cal_editor",
     )
