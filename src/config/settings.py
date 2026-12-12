@@ -1,8 +1,4 @@
-### Core Application Source Code (`src/` and `app.py`)
-
-#### `src/config/settings.py`
-python
-from future import annotations
+from __future__ import annotations
 
 MANDATORY_HISTORICAL_COLUMNS: list[str] = [
     "date",
