@@ -12,6 +12,7 @@ Interactive Python/Streamlit application for end-to-end e-commerce and fulfillme
 
 ## Local Setup & Execution
 
+```bash
 
 python -m venv .venv
 source .venv/bin/activate
