@@ -5,12 +5,10 @@ import streamlit as st
 
 from src.business_logic.forecaster import generate_baseline_and_seasonal_forecast
 from src.config.settings import (
-    DEFAULT_FORECAST_DAYS,
     DEFAULT_PAYDAY_END,
     DEFAULT_PAYDAY_START,
     DEFAULT_RECENCY_WEIGHT,
-    MAX_FORECAST_DAYS,
-    MIN_FORECAST_DAYS,
+    FORECAST_HORIZON_PRESETS,
     RAMADAN_PHASES,
 )
 from src.services.benchmark_assistant import get_advisory_market_benchmarks
@@ -24,15 +22,27 @@ def render_tab_forecasting() -> None:
         st.warning("Please ingest and validate historical data in Tab 1 first.")
         return
 
+    # --- BAGIAN YANG DIPERBARUI: Input Horizon Dinamis & Parameter ---
     c1, c2, c3, c4 = st.columns(4)
-    horizon_days = c1.number_input(
-        "Forecast Horizon (Days)",
-        min_value=MIN_FORECAST_DAYS,
-        max_value=MAX_FORECAST_DAYS,
-        value=DEFAULT_FORECAST_DAYS,
-        step=1,
-        help="Use 365 for a full-year projection (e.g., Full Year 2027).",
+
+    horizon_mode = c1.selectbox(
+        "Forecast Horizon Mode",
+        options=list(FORECAST_HORIZON_PRESETS.keys()),
+        index=0,  # Default 30 hari agar ringan saat pertama dibuka
     )
+
+    if horizon_mode == "Custom Days":
+        horizon_days = c1.number_input(
+            "Custom Days",
+            min_value=1,
+            max_value=730,
+            value=365,
+            step=1,
+        )
+    else:
+        horizon_days = FORECAST_HORIZON_PRESETS[horizon_mode]
+        c1.caption(f"Target horizon: **{horizon_days} days**")
+
     training_window = c2.selectbox(
         "Training Window (BR-01)",
         ["24-Month Recency Weighted", "Last 12 Months"],
@@ -55,11 +65,19 @@ def render_tab_forecasting() -> None:
     st.session_state["payday_start"] = int(payday_start)
     st.session_state["payday_end"] = int(payday_end)
 
+    # Kontrol Cross-Join di UI untuk mencegah OOM saat horizon panjang (misal 365 hari)
+    with st.expander("Advanced Execution & Memory Settings", expanded=False):
+        batch_by_warehouse = st.checkbox(
+            "Process Cross-Join per Warehouse (Recommended for >90 days to prevent OOM crash)",
+            value=horizon_days > 90,
+            help="Memecah pembuatan matriks tanggal × dimensi per warehouse agar konsumsi RAM tetap aman.",
+        )
+
+    # --- BAGIAN LAMA YANG TETAP DIPERTAHANKAN ---
     st.markdown("### 4-Phase Ramadan & Idul Fitri Seasonal Calendar (`BR-07`, `BR-08`)")
     st.caption(
         "When `Double Day` or `Payday` falls inside a Ramadan phase, campaign uplift multiplies "
-        "on top of the Ramadan-Adjusted Base rather than a Normal Day baseline. "
-        "Ensure both historical years and target forecast year (e.g., 2027) are listed."
+        "on top of the Ramadan-Adjusted Base rather than a Normal Day baseline."
     )
     default_cal = st.session_state.get(
         "seasonal_calendar_df",
@@ -77,7 +95,7 @@ def render_tab_forecasting() -> None:
     edited_cal = st.data_editor(
         default_cal,
         num_rows="dynamic",
-        use_container_width=True,
+        width="stretch",
         column_config={
             "year": st.column_config.NumberColumn(
                 "Year", min_value=2020, max_value=2035, step=1, format="%d", required=True
@@ -105,7 +123,7 @@ def render_tab_forecasting() -> None:
             "Strictly advisory open-source macro references. Values do NOT auto-overwrite your forecast; "
             "apply desired adjustments explicitly in `manual_uplift_adj_pct` above."
         )
-        st.dataframe(get_advisory_market_benchmarks(), use_container_width=True)
+        st.dataframe(get_advisory_market_benchmarks(), width="stretch")
 
     if st.button("Run Baseline & Seasonal Forecast Engine", type="primary"):
         with st.spinner("Training recency-weighted model on active entities..."):
@@ -117,6 +135,7 @@ def render_tab_forecasting() -> None:
                 recency_weight=float(recency_weight),
                 payday_start=int(payday_start),
                 payday_end=int(payday_end),
+                batch_by_warehouse=bool(batch_by_warehouse),
             )
             st.session_state["forecast_output"] = res
 
@@ -140,8 +159,8 @@ def render_tab_forecasting() -> None:
                 pd.DataFrame(
                     [{"Phase": k, "Multiplier": v} for k, v in res.phase_multipliers.items()]
                 ),
-                use_container_width=True,
+                width="stretch",
             )
         with col_m2:
             st.markdown("**Warehouse Backtest Accuracy**")
-            st.dataframe(res.warehouse_metrics, use_container_width=True)
+            st.dataframe(res.warehouse_metrics, width="stretch")
