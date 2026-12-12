@@ -11,8 +11,9 @@ Interactive Python/Streamlit application for end-to-end e-commerce and fulfillme
 - **7-Tab Excel Export:** Generates `Executive_Summary`, `Daily_Order_Forecast`, `Manpower_Plan`, `COGS_Projection`, `Courier_Allocation`, `Non_Active_Audit_Log`, and `Scenario_Assumptions_Log`.
 
 ## Local Setup & Execution
-```bash
+
+
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
