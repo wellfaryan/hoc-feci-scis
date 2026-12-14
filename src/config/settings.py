@@ -52,3 +52,14 @@ FORECAST_HORIZON_PRESETS: dict[str, int] = {
     "365 Days (Full Year 2027)": 365,
     "Custom Days": 0,
 }
+
+# Optional TimesFM 2.5 Integration Settings (Non-Invasive)
+FORECAST_ENGINES: list[str] = [
+    "Existing Engine (Default)",
+    "Model Comparison (Shadow Mode)",
+    "TimesFM 2.5",
+]
+DEFAULT_FORECAST_ENGINE: str = "Existing Engine (Default)"
+TIMESFM_CHECKPOINT_ID: str = "google/timesfm-2.5-200m-pytorch"
+TIMESFM_DEFAULT_CONTEXT_LENGTH: int = 512
+TIMESFM_DEFAULT_BATCH_SIZE: int = 32
