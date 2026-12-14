@@ -2,12 +2,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
 
 from src.business_logic.calendar_engine import classify_gregorian_tag, map_ramadan_phases
-from src.config.settings import COLD_START_MIN_DAYS, DEFAULT_RECENCY_WEIGHT, RAMADAN_PHASES
+from src.config.settings import (
+    COLD_START_MIN_DAYS,
+    DEFAULT_FORECAST_ENGINE,
+    DEFAULT_RECENCY_WEIGHT,
+    RAMADAN_PHASES,
+    TIMESFM_CHECKPOINT_ID,
+    TIMESFM_DEFAULT_BATCH_SIZE,
+    TIMESFM_DEFAULT_CONTEXT_LENGTH,
+)
+from src.services.timesfm_adapter import TimesFM25Adapter, TimesFMExecutionDiagnostics
+
+if TYPE_CHECKING:
+    from src.business_logic.model_evaluator import EvaluationReport
 
 
 @dataclass
@@ -19,6 +33,11 @@ class ForecastOutput:
     cold_start_pairs: list[tuple[str, str]]
     phase_multipliers: dict[str, float]
     event_multipliers: dict[str, float]
+    # Optional backward-compatible extensions for Shadow Mode & TimesFM 2.5
+    engine_used: str = DEFAULT_FORECAST_ENGINE
+    shadow_forecast: pd.DataFrame | None = None
+    timesfm_diagnostics: TimesFMExecutionDiagnostics | None = None
+    evaluation_report: EvaluationReport | None = None
 
 
 def _compute_error_metrics(actual: np.ndarray, pred: np.ndarray) -> tuple[float, float]:
@@ -33,6 +52,46 @@ def _compute_error_metrics(actual: np.ndarray, pred: np.ndarray) -> tuple[float,
     return round(wape, 2), round(mape, 2)
 
 
+def _apply_seasonal_and_calendar_layers(
+    grid_df: pd.DataFrame,
+    normal_baseline: pd.Series | np.ndarray,
+    output_cols: list[str],
+) -> pd.DataFrame:
+    """
+    Apply authoritative 4-phase Ramadan (BR-07) and Double Day/Payday dominance (BR-08)
+    on top of any deseasonalized normal_baseline vector without double-counting.
+    """
+    base_vec = np.maximum(np.asarray(normal_baseline, dtype=np.float32), 0.0)
+    seasonal_idx = grid_df["seasonal_index"].to_numpy(dtype=np.float32)
+    event_mult = grid_df["event_mult"].to_numpy(dtype=np.float32)
+
+    ramadan_adjusted_base = base_vec * seasonal_idx
+    calendar_adjusted_base = ramadan_adjusted_base * event_mult
+    non_ramadan_calendar_base = base_vec * event_mult
+
+    baseline_orders = np.rint(non_ramadan_calendar_base).astype(np.int32)
+    total_cal_seasonal = np.rint(calendar_adjusted_base).astype(np.int32)
+    seasonal_uplift = (total_cal_seasonal - baseline_orders).astype(np.int32)
+    total_orders = np.maximum(baseline_orders + seasonal_uplift, 0).astype(np.int32)
+
+    res = pd.DataFrame(
+        {
+            "Date": grid_df["Date"].values,
+            "Warehouse": grid_df["warehouse"].values,
+            "Brand": grid_df["brand"].values,
+            "Channel": grid_df["channel"].values,
+            "Seasonal_Phase": grid_df["Seasonal_Phase"].values,
+            "Calendar_Tag": grid_df["Calendar_Tag"].values,
+            "Baseline_Orders": baseline_orders,
+            "Seasonal_Uplift": seasonal_uplift,
+            "Campaign_Uplift": np.zeros(len(grid_df), dtype=np.int32),
+            "New_Client_Orders": np.zeros(len(grid_df), dtype=np.int32),
+            "Total_Forecast_Orders": total_orders,
+        }
+    )
+    return res[output_cols]
+
+
 def generate_baseline_and_seasonal_forecast(
     df_active: pd.DataFrame,
     seasonal_calendar_df: pd.DataFrame | None,
@@ -42,10 +101,15 @@ def generate_baseline_and_seasonal_forecast(
     payday_start: int = 25,
     payday_end: int = 2,
     batch_by_warehouse: bool = True,
+    engine_mode: str = DEFAULT_FORECAST_ENGINE,
+    timesfm_context_length: int = TIMESFM_DEFAULT_CONTEXT_LENGTH,
+    timesfm_batch_size: int = TIMESFM_DEFAULT_BATCH_SIZE,
+    run_rolling_backtest: bool = False,
 ) -> ForecastOutput:
     """
     Train recency-weighted baseline model strictly on df_active, enforce 30-day cold-start,
     and apply 4-phase Ramadan + Double Day/Payday overlap dominance (BR-01, BR-02, BR-05, BR-07, BR-08).
+    Supports optional non-invasive TimesFM 2.5 execution in Shadow Mode or Active Engine mode.
     """
     empty_cols = [
         "Date",
@@ -69,6 +133,7 @@ def generate_baseline_and_seasonal_forecast(
             cold_start_pairs=[],
             phase_multipliers={p: 1.0 for p in RAMADAN_PHASES},
             event_multipliers={"Normal Day": 1.0, "Payday": 1.0, "Double Day": 1.0},
+            engine_used=DEFAULT_FORECAST_ENGINE,
         )
 
     df = df_active[["date", "warehouse", "brand", "channel", "total_order"]].copy()
@@ -105,6 +170,7 @@ def generate_baseline_and_seasonal_forecast(
             cold_start_pairs=cold_start_pairs,
             phase_multipliers={p: 1.0 for p in RAMADAN_PHASES},
             event_multipliers={"Normal Day": 1.0, "Payday": 1.0, "Double Day": 1.0},
+            engine_used=DEFAULT_FORECAST_ENGINE,
         )
 
     # Aggregate to Warehouse x Brand x Channel x Date grain (DEC-002)
@@ -201,6 +267,12 @@ def generate_baseline_and_seasonal_forecast(
     )
     panel["clean_base"] = (panel["deseasonalized_orders"] / panel["hist_event_mult"]).astype(np.float32)
 
+    # Preserve clean_base slice only if TimesFM mode is requested
+    use_timesfm = engine_mode in {"Model Comparison (Shadow Mode)", "TimesFM 2.5"}
+    clean_history_for_tfm: pd.DataFrame | None = None
+    if use_timesfm:
+        clean_history_for_tfm = panel[["warehouse", "brand", "channel", "date", "clean_base"]].copy()
+
     # Weighted DOW profile per (warehouse, brand, channel)
     panel["weighted_clean"] = (panel["clean_base"] * panel["sample_weight"]).astype(np.float32)
     dow_stats = (
@@ -240,7 +312,6 @@ def generate_baseline_and_seasonal_forecast(
         on=["warehouse", "brand", "channel", "dow"],
         how="left",
     )
-    # Fixed multiplication operators (previously accidentally turned into '-' signs)
     bt_panel["bt_pred"] = (
         bt_panel["dow_base_rate"]
         * bt_panel["hist_phase_mult"]
@@ -266,6 +337,29 @@ def generate_baseline_and_seasonal_forecast(
     future_dates = pd.date_range(
         max_hist_date + pd.Timedelta(days=1), periods=int(horizon_days), freq="D"
     )
+
+    # Run TimesFM 2.5 adapter if Shadow Mode or TimesFM 2.5 engine is requested
+    tfm_lookup: pd.DataFrame | None = None
+    tfm_diagnostics: TimesFMExecutionDiagnostics | None = None
+    if use_timesfm and clean_history_for_tfm is not None:
+        adapter = TimesFM25Adapter(
+            checkpoint_id=TIMESFM_CHECKPOINT_ID,
+            context_length=int(timesfm_context_length),
+            batch_size=int(timesfm_batch_size),
+            min_history_days=COLD_START_MIN_DAYS,
+            use_streamlit_cache=True,
+        )
+        tfm_res = adapter.forecast_clean_baseline(
+            history_panel=clean_history_for_tfm,
+            future_dates=future_dates,
+            value_col="clean_base",
+        )
+        tfm_diagnostics = tfm_res.diagnostics
+        if tfm_res.forecast_df is not None and not tfm_res.diagnostics.used_fallback:
+            tfm_lookup = tfm_res.forecast_df
+        del clean_history_for_tfm
+        gc.collect()
+
     future_cal_df = pd.DataFrame({"Date": future_dates})
     future_cal_df["dow"] = future_cal_df["Date"].dt.dayofweek.astype(np.int8)
     future_cal_df["step_ahead"] = (future_cal_df["Date"] - max_hist_date).dt.days.clip(upper=60).astype(np.float32)
@@ -300,6 +394,8 @@ def generate_baseline_and_seasonal_forecast(
         wh_groups = [series_lookup]
 
     out_parts: list[pd.DataFrame] = []
+    shadow_parts: list[pd.DataFrame] = []
+
     for wh_series in wh_groups:
         fut_grid = wh_series.merge(future_cal_df, how="cross")
         fut_grid = fut_grid.merge(
@@ -309,45 +405,95 @@ def generate_baseline_and_seasonal_forecast(
         )
         fut_grid["dow_base_rate"] = fut_grid["dow_base_rate"].fillna(0.0).astype(np.float32)
 
-        normal_baseline = fut_grid["dow_base_rate"] * (
+        existing_normal_baseline = fut_grid["dow_base_rate"] * (
             1.0 + fut_grid["trend_rate"] * fut_grid["step_ahead"]
         ).clip(lower=0.5)
 
-        ramadan_adjusted_base = normal_baseline * fut_grid["seasonal_index"]
-        calendar_adjusted_base = ramadan_adjusted_base * fut_grid["event_mult"]
-        non_ramadan_calendar_base = normal_baseline * fut_grid["event_mult"]
+        existing_part = _apply_seasonal_and_calendar_layers(
+            fut_grid, existing_normal_baseline, empty_cols
+        )
+        out_parts.append(existing_part)
 
-        fut_grid["Baseline_Orders"] = np.rint(non_ramadan_calendar_base).astype(np.int32)
-        total_cal_seasonal = np.rint(calendar_adjusted_base).astype(np.int32)
-        fut_grid["Seasonal_Uplift"] = (total_cal_seasonal - fut_grid["Baseline_Orders"]).astype(np.int32)
-        fut_grid["Campaign_Uplift"] = np.int32(0)
-        fut_grid["New_Client_Orders"] = np.int32(0)
-        fut_grid["Total_Forecast_Orders"] = np.maximum(
-            fut_grid["Baseline_Orders"] + fut_grid["Seasonal_Uplift"], 0
-        ).astype(np.int32)
+        if tfm_lookup is not None:
+            fut_tfm = fut_grid.merge(
+                tfm_lookup,
+                on=["warehouse", "brand", "channel", "Date"],
+                how="left",
+            )
+            # If a specific series was skipped by TimesFM, fill its normal baseline from existing
+            tfm_norm_base = fut_tfm["timesfm_normal_baseline"].fillna(existing_normal_baseline)
+            tfm_part = _apply_seasonal_and_calendar_layers(
+                fut_tfm, tfm_norm_base, empty_cols
+            )
+            shadow_parts.append(tfm_part)
+            del fut_tfm
 
-        part = fut_grid.rename(
-            columns={"warehouse": "Warehouse", "brand": "Brand", "channel": "Channel"}
-        )[empty_cols].copy()
-        out_parts.append(part)
-
-        del fut_grid, normal_baseline, ramadan_adjusted_base, calendar_adjusted_base, non_ramadan_calendar_base
+        del fut_grid, existing_normal_baseline
         gc.collect()
 
-    out_df = (
+    existing_out_df = (
         pd.concat(out_parts, ignore_index=True)
         .sort_values(["Date", "Warehouse", "Brand", "Channel"])
         .reset_index(drop=True)
     )
     del out_parts
+
+    shadow_out_df: pd.DataFrame | None = None
+    if shadow_parts:
+        shadow_out_df = (
+            pd.concat(shadow_parts, ignore_index=True)
+            .sort_values(["Date", "Warehouse", "Brand", "Channel"])
+            .reset_index(drop=True)
+        )
+        del shadow_parts
+
+    # Decide authoritative output according to engine_mode and fallback status
+    if engine_mode == "TimesFM 2.5" and shadow_out_df is not None:
+        final_daily_df = shadow_out_df
+        final_shadow_df = existing_out_df
+        actual_engine_used = "TimesFM 2.5"
+    elif engine_mode == "Model Comparison (Shadow Mode)":
+        final_daily_df = existing_out_df
+        final_shadow_df = shadow_out_df
+        actual_engine_used = (
+            "Model Comparison (Shadow Mode)"
+            if shadow_out_df is not None
+            else "Existing Engine (Default)"
+        )
+    else:
+        final_daily_df = existing_out_df
+        final_shadow_df = None
+        actual_engine_used = "Existing Engine (Default)"
+
+    eval_report = None
+    if run_rolling_backtest and use_timesfm:
+        from src.business_logic.model_evaluator import run_rolling_origin_backtest
+
+        eval_report = run_rolling_origin_backtest(
+            df_active=df_active,
+            seasonal_calendar_df=seasonal_calendar_df,
+            fold_horizon_days=min(14, int(horizon_days)),
+            n_folds=2,
+            training_window=training_window,
+            recency_weight=recency_weight,
+            payday_start=payday_start,
+            payday_end=payday_end,
+            timesfm_context_length=timesfm_context_length,
+            timesfm_batch_size=timesfm_batch_size,
+        )
+
     gc.collect()
 
     return ForecastOutput(
-        daily_forecast=out_df,
+        daily_forecast=final_daily_df,
         overall_wape=overall_wape,
         overall_mape=overall_mape,
         warehouse_metrics=wh_metrics_df,
         cold_start_pairs=cold_start_pairs,
         phase_multipliers=phase_multipliers,
         event_multipliers=event_multipliers,
+        engine_used=actual_engine_used,
+        shadow_forecast=final_shadow_df,
+        timesfm_diagnostics=tfm_diagnostics,
+        evaluation_report=eval_report,
     )
