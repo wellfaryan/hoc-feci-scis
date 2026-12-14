@@ -5,11 +5,15 @@ import streamlit as st
 
 from src.business_logic.forecaster import generate_baseline_and_seasonal_forecast
 from src.config.settings import (
+    DEFAULT_FORECAST_ENGINE,
     DEFAULT_PAYDAY_END,
     DEFAULT_PAYDAY_START,
     DEFAULT_RECENCY_WEIGHT,
+    FORECAST_ENGINES,
     FORECAST_HORIZON_PRESETS,
     RAMADAN_PHASES,
+    TIMESFM_DEFAULT_BATCH_SIZE,
+    TIMESFM_DEFAULT_CONTEXT_LENGTH,
 )
 from src.services.benchmark_assistant import get_advisory_market_benchmarks
 
@@ -22,13 +26,12 @@ def render_tab_forecasting() -> None:
         st.warning("Please ingest and validate historical data in Tab 1 first.")
         return
 
-    # --- BAGIAN YANG DIPERBARUI: Input Horizon Dinamis & Parameter ---
     c1, c2, c3, c4 = st.columns(4)
 
     horizon_mode = c1.selectbox(
         "Forecast Horizon Mode",
         options=list(FORECAST_HORIZON_PRESETS.keys()),
-        index=0,  # Default 30 hari agar ringan saat pertama dibuka
+        index=0,
     )
 
     if horizon_mode == "Custom Days":
@@ -65,15 +68,46 @@ def render_tab_forecasting() -> None:
     st.session_state["payday_start"] = int(payday_start)
     st.session_state["payday_end"] = int(payday_end)
 
-    # Kontrol Cross-Join di UI untuk mencegah OOM saat horizon panjang (misal 365 hari)
-    with st.expander("Advanced Execution & Memory Settings", expanded=False):
+    with st.expander("Advanced Execution, Memory & Optional TimesFM 2.5 Settings", expanded=False):
         batch_by_warehouse = st.checkbox(
             "Process Cross-Join per Warehouse (Recommended for >90 days to prevent OOM crash)",
             value=horizon_days > 90,
             help="Memecah pembuatan matriks tanggal × dimensi per warehouse agar konsumsi RAM tetap aman.",
         )
 
-    # --- BAGIAN LAMA YANG TETAP DIPERTAHANKAN ---
+        st.markdown("---")
+        e1, e2, e3 = st.columns(3)
+        engine_mode = e1.selectbox(
+            "Forecasting Engine Mode",
+            options=FORECAST_ENGINES,
+            index=FORECAST_ENGINES.index(DEFAULT_FORECAST_ENGINE),
+            help=(
+                "Existing Engine (Default): Authoritative statistical + Ridge baseline. "
+                "Model Comparison (Shadow Mode): Keeps Existing Engine authoritative while running TimesFM 2.5 in shadow. "
+                "TimesFM 2.5: Uses TimesFM 2.5 deseasonalized baseline with automatic fallback."
+            ),
+        )
+        timesfm_context_length = e2.selectbox(
+            "TimesFM Context Length (Days)",
+            options=[128, 256, 512, 730, 1024],
+            index=[128, 256, 512, 730, 1024].index(TIMESFM_DEFAULT_CONTEXT_LENGTH),
+            disabled=(engine_mode == "Existing Engine (Default)"),
+        )
+        timesfm_batch_size = e3.number_input(
+            "TimesFM Batch Size",
+            min_value=1,
+            max_value=256,
+            value=TIMESFM_DEFAULT_BATCH_SIZE,
+            step=4,
+            disabled=(engine_mode == "Existing Engine (Default)"),
+        )
+        run_rolling_backtest = st.checkbox(
+            "Run Rolling-Origin Backtest Comparison (Existing vs TimesFM 2.5)",
+            value=False,
+            disabled=(engine_mode == "Existing Engine (Default)"),
+            help="Performs leak-free rolling-origin backtesting across calendar tags, Ramadan phases, brands, warehouses, and months.",
+        )
+
     st.markdown("### 4-Phase Ramadan & Idul Fitri Seasonal Calendar (`BR-07`, `BR-08`)")
     st.caption(
         "When `Double Day` or `Payday` falls inside a Ramadan phase, campaign uplift multiplies "
@@ -126,7 +160,7 @@ def render_tab_forecasting() -> None:
         st.dataframe(get_advisory_market_benchmarks(), width="stretch")
 
     if st.button("Run Baseline & Seasonal Forecast Engine", type="primary"):
-        with st.spinner("Training recency-weighted model on active entities..."):
+        with st.spinner("Running forecasting pipeline on active entities..."):
             res = generate_baseline_and_seasonal_forecast(
                 df_active=df_active,
                 seasonal_calendar_df=edited_cal,
@@ -136,11 +170,30 @@ def render_tab_forecasting() -> None:
                 payday_start=int(payday_start),
                 payday_end=int(payday_end),
                 batch_by_warehouse=bool(batch_by_warehouse),
+                engine_mode=engine_mode,
+                timesfm_context_length=int(timesfm_context_length),
+                timesfm_batch_size=int(timesfm_batch_size),
+                run_rolling_backtest=bool(run_rolling_backtest),
             )
             st.session_state["forecast_output"] = res
 
     res = st.session_state.get("forecast_output")
     if res is not None:
+        # Display TimesFM diagnostics & fallback status if TimesFM was requested
+        diag = getattr(res, "timesfm_diagnostics", None)
+        if diag is not None and diag.requested:
+            if diag.used_fallback:
+                st.warning(
+                    f"TimesFM 2.5 fallback triggered — Existing Engine remains active. "
+                    f"Reason: {diag.fallback_reason}"
+                )
+            else:
+                st.success(
+                    f"TimesFM 2.5 ({diag.checkpoint_id}) executed on {diag.device.upper()} | "
+                    f"Series: {diag.series_count} | Load: {diag.load_time_sec}s | "
+                    f"Inference: {diag.inference_time_sec}s | Active Output: {res.engine_used}"
+                )
+
         k1, k2, k3 = st.columns(3)
         k1.metric("Backtest Overall WAPE", f"{res.overall_wape:.2f}%")
         k2.metric("Backtest Overall MAPE", f"{res.overall_mape:.2f}%")
@@ -164,3 +217,47 @@ def render_tab_forecasting() -> None:
         with col_m2:
             st.markdown("**Warehouse Backtest Accuracy**")
             st.dataframe(res.warehouse_metrics, width="stretch")
+
+        # Shadow Mode comparison summary
+        shadow_df = getattr(res, "shadow_forecast", None)
+        if shadow_df is not None and not shadow_df.empty and not res.daily_forecast.empty:
+            with st.expander("Shadow Mode Forecast Volume Comparison (Authoritative vs Shadow)", expanded=True):
+                auth_daily = (
+                    res.daily_forecast.groupby("Date", as_index=False)["Total_Forecast_Orders"]
+                    .sum()
+                    .rename(columns={"Total_Forecast_Orders": "Authoritative_Orders"})
+                )
+                shad_daily = (
+                    shadow_df.groupby("Date", as_index=False)["Total_Forecast_Orders"]
+                    .sum()
+                    .rename(columns={"Total_Forecast_Orders": "Shadow_Orders"})
+                )
+                comp_daily = auth_daily.merge(shad_daily, on="Date", how="outer").fillna(0)
+                comp_daily["Diff_Orders"] = comp_daily["Shadow_Orders"] - comp_daily["Authoritative_Orders"]
+                st.dataframe(comp_daily, width="stretch")
+
+        # Rolling-Origin Backtest Report
+        eval_rep = getattr(res, "evaluation_report", None)
+        if eval_rep is not None and not eval_rep.overall_summary.empty:
+            with st.expander("Rolling-Origin Backtest Evaluation (Existing vs TimesFM 2.5)", expanded=True):
+                st.markdown("**Overall Accuracy & Bias**")
+                st.dataframe(eval_rep.overall_summary, width="stretch")
+
+                c_ev1, c_ev2 = st.columns(2)
+                with c_ev1:
+                    st.markdown("**By Calendar Tag (Normal, Payday, Double Day)**")
+                    st.dataframe(eval_rep.calendar_tag_metrics, width="stretch")
+                with c_ev2:
+                    st.markdown("**By Ramadan Phase**")
+                    st.dataframe(eval_rep.ramadan_phase_metrics, width="stretch")
+
+                c_ev3, c_ev4 = st.columns(2)
+                with c_ev3:
+                    st.markdown("**By Warehouse**")
+                    st.dataframe(eval_rep.warehouse_metrics, width="stretch")
+                with c_ev4:
+                    st.markdown("**By Customer / Brand**")
+                    st.dataframe(eval_rep.customer_metrics, width="stretch")
+
+                st.markdown("**Monthly Aggregate Accuracy**")
+                st.dataframe(eval_rep.monthly_metrics, width="stretch")
