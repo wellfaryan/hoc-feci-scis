@@ -1,0 +1,17 @@
+name: Sync to Hugging Face Spaces
+on:
+  push:
+    branches: [main]
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+      - name: Push to HF Space
+        env:
+          HF_TOKEN: ${{HFAKRKEMItJa3aEtIaF5tLfbCCBxvC0}}
+        run: git push --force https://wellboy:$HF_TOKEN@huggingface.co/spaces/wellboy/hoc-feci-scis main
