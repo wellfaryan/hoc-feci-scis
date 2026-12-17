@@ -45,3 +45,11 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+import time
+import streamlit as st
+
+t0 = time.perf_counter()
+# letakkan proses load data / filter / kalkulasi di sini
+st.caption(f"Waktu proses: {time.perf_counter() - t0:.2f} detik")
