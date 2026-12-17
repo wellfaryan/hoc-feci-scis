@@ -211,19 +211,16 @@ def render_tab_forecasting() -> None:
         )
         st.dataframe(get_advisory_market_benchmarks(), width="stretch")
 
-        if st.button(
+    if st.button(
         "Run Baseline & Seasonal Forecast Engine",
         type="primary",
     ):
-
         with st.spinner(
             "Running forecasting pipeline on active entities..."
         ):
-
             with track_performance(
                 f"forecast_execution | engine={engine_mode}"
             ):
-
                 res = generate_baseline_and_seasonal_forecast(
                     df_active=df_active,
                     seasonal_calendar_df=edited_cal,
