@@ -8,17 +8,25 @@ from src.components.tab_ingestion import render_tab_ingestion
 from src.components.tab_operations import render_tab_operations
 from src.components.tab_scenarios import render_tab_scenarios
 
+from src.utils.performance import track_performance
+
 
 def main() -> None:
+
     st.set_page_config(
         page_title="Order & Operational Demand Forecasting Mini App",
         page_icon="📦",
         layout="wide",
     )
-    st.title("📦 Order & Operational Demand Forecasting Mini App (v1.3)")
+
+    st.title(
+        "📦 Order & Operational Demand Forecasting Mini App (v1.3)"
+    )
+
     st.caption(
-        "End-to-End Demand Planning, Active/Non-Active Governance, 4-Phase Ramadan Overlap "
-        "Simulation & Downstream Manpower / 5-Component COGS / Courier Calculator"
+        "End-to-End Demand Planning, Active/Non-Active Governance, "
+        "4-Phase Ramadan Overlap Simulation & Downstream Manpower / "
+        "5-Component COGS / Courier Calculator"
     )
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs(
@@ -32,24 +40,26 @@ def main() -> None:
     )
 
     with tab1:
-        render_tab_ingestion()
+        with track_performance("tab_ingestion"):
+            render_tab_ingestion()
+
     with tab2:
-        render_tab_forecasting()
+        with track_performance("tab_forecasting"):
+            render_tab_forecasting()
+
     with tab3:
-        render_tab_scenarios()
+        with track_performance("tab_scenarios"):
+            render_tab_scenarios()
+
     with tab4:
-        render_tab_operations()
+        with track_performance("tab_operations"):
+            render_tab_operations()
+
     with tab5:
-        render_tab_dashboard()
+        with track_performance("tab_dashboard"):
+            render_tab_dashboard()
 
 
 if __name__ == "__main__":
-    main()
-
-
-import time
-import streamlit as st
-
-t0 = time.perf_counter()
-# letakkan proses load data / filter / kalkulasi di sini
-st.caption(f"Waktu proses: {time.perf_counter() - t0:.2f} detik")
+    with track_performance("full_app_execution"):
+        main()
