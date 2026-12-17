@@ -1,3 +1,67 @@
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+
+import pandas as pd
+import streamlit as st
+
+from src.utils.performance import track_performance
+from src.business_logic.governance import (
+    compute_non_active_audit_log,
+    partition_active_non_active,
+    sync_brand_warehouse_status,
+)
+from src.business_logic.validation import validate_and_clean_historical
+from src.services.sample_data import generate_sample_dataset_and_config
+
+
+def _read_uploaded_table(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    with track_performance("historical_file_loading"):
+        buffer = BytesIO(file_bytes)
+        if file_name.lower().endswith(".csv"):
+            return pd.read_csv(buffer)
+        return pd.read_excel(buffer)
+
+
+def render_tab_ingestion() -> None:
+    st.subheader("1. Data Ingestion, Validation & Brand-Warehouse Governance")
+
+    col_btn, col_info = st.columns([1, 2])
+    with col_btn:
+        if st.button("Load Sample 24-Month Dataset & Config", type="primary"):
+            sample_hist, sample_cfg = generate_sample_dataset_and_config()
+            val_res = validate_and_clean_historical(sample_hist)
+            st.session_state["raw_hist_df"] = val_res.df
+            st.session_state["val_warnings"] = val_res.warnings
+            st.session_state["status_df"] = sample_cfg["Brand_Warehouse_Status"]
+            st.session_state["manpower_params_df"] = sample_cfg["Manpower_Params"]
+            st.session_state["cogs_params_df"] = sample_cfg["COGS_Params"]
+            st.session_state["scenarios_df"] = sample_cfg["Planned_Scenarios"]
+            st.session_state["seasonal_calendar_df"] = sample_cfg["Seasonal_Calendar"]
+            st.session_state.pop("historical_file_signature", None)
+            st.session_state.pop("config_file_signature", None)
+            st.rerun()
+    with col_info:
+        st.caption(
+            "Upload your historical `.xlsx`/`.csv` order extract and optional 5-sheet "
+            "`operational_master_config.xlsx`, or load the built-in 24-month sample dataset."
+        )
+
+    up_col1, up_col2 = st.columns(2)
+    with up_col1:
+        hist_file = st.file_uploader(
+            "Upload Historical Orders (.xlsx or .csv)", type=["xlsx", "csv"]
+        )
+        if hist_file is not None:
+            file_bytes = hist_file.getvalue()
+            file_signature = (hist_file.name, sha256(file_bytes).hexdigest())
+
+            if (
+                st.session_state.get("historical_file_signature") != file_signature
+                or "raw_hist_df" not in st.session_state
+            ):
+                try:
                     raw = _read_uploaded_table(file_bytes, hist_file.name)
                     with track_performance("historical_validation"):
                         val_res = validate_and_clean_historical(raw)
