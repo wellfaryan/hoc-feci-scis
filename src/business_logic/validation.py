@@ -35,7 +35,7 @@ def validate_and_clean_historical(raw_df: pd.DataFrame) -> ValidationResult:
         return ValidationResult(is_valid=False, errors=errors)
 
     # VAL-02: Grand Total / Summary Row Stripping
-    summary_pattern = r"^\s*(grand\s*total|total)\s*$"
+    summary_pattern = r"^\s*(?:grand\s*total|total)\s*$"
     mask_summary = pd.Series(False, index=df.index)
     for check_col in ["date", "warehouse", "brand"]:
         mask_summary |= (
