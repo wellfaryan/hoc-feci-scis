@@ -132,25 +132,15 @@ def render_tab_ingestion() -> None:
         )
 
         if cfg_file is not None:
-
             config_bytes = cfg_file.getvalue()
-
             config_signature = (
                 cfg_file.name,
                 sha256(config_bytes).hexdigest(),
             )
 
-            if (
-                st.session_state.get("config_file_signature")
-                != config_signature
-            ):
-
+            if st.session_state.get("config_file_signature") != config_signature:
                 try:
-
-                    with track_performance(
-                        "master_configuration_loading"
-                    ):
-
+                    with track_performance("master_configuration_loading"):
                         sheet_map = {
                             "Brand_Warehouse_Status": "status_df",
                             "Manpower_Params": "manpower_params_df",
@@ -161,53 +151,28 @@ def render_tab_ingestion() -> None:
 
                         loaded_config = {}
 
-                        with pd.ExcelFile(
-                            BytesIO(config_bytes)
-                        ) as xls:
-
+                        with pd.ExcelFile(BytesIO(config_bytes)) as xls:
                             for s_name, state_key in sheet_map.items():
-
                                 if s_name in xls.sheet_names:
-
-                                    loaded_config[state_key] = (
-                                        pd.read_excel(
-                                            xls,
-                                            sheet_name=s_name,
-                                        )
+                                    loaded_config[state_key] = pd.read_excel(
+                                        xls,
+                                        sheet_name=s_name,
                                     )
 
                         for state_key, dataframe in loaded_config.items():
-
                             st.session_state[state_key] = dataframe
 
-                        st.session_state[
-                            "config_file_signature"
-                        ] = config_signature
+                        st.session_state["config_file_signature"] = config_signature
 
-                    st.success(
-                        "Master configuration workbook loaded."
-                    )
+                    st.success("Master configuration workbook loaded.")
 
                 except Exception as exc:
-
-                    st.error(
-                        f"Failed to load master configuration: {exc}"
-                    )
-
+                    st.error(f"Failed to load master configuration: {exc}")
                     st.stop()
-
             else:
-
-                st.caption(
-                    "Using previously loaded master configuration."
-                )
-
+                st.caption("Using previously loaded master configuration.")
         else:
-
-            st.session_state.pop(
-                "config_file_signature",
-                None,
-            )
+            st.session_state.pop("config_file_signature", None)
 
     for w in st.session_state.get("val_warnings", []):
         st.warning(w)
