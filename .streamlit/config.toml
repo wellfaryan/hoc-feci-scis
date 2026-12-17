@@ -8,3 +8,13 @@ font = "sans serif"
 [server]
 headless = true
 maxUploadSize = 200
+
+[server]
+headless = true
+address = "0.0.0.0"
+
+[browser]
+gatherUsageStats = false
+
+[logger]
+level = "info"
