@@ -18,6 +18,91 @@ from src.config.settings import (
 from src.services.benchmark_assistant import get_advisory_market_benchmarks
 
 
+def _get_empty_seasonal_calendar() -> pd.DataFrame:
+    return pd.DataFrame(
+        columns=[
+            "year",
+            "seasonal_phase",
+            "start_date",
+            "end_date",
+            "manual_uplift_adj_pct",
+            "market_benchmark_note",
+        ]
+    )
+
+
+def _normalize_calendar_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in ("start_date", "end_date"):
+        if col in out.columns:
+            out[col] = pd.to_datetime(out[col], errors="coerce").dt.date
+    if "year" in out.columns:
+        out["year"] = pd.to_numeric(out["year"], errors="coerce")
+    if "manual_uplift_adj_pct" in out.columns:
+        out["manual_uplift_adj_pct"] = pd.to_numeric(
+            out["manual_uplift_adj_pct"], errors="coerce"
+        )
+    return out
+
+
+@st.fragment
+def render_seasonal_calendar_section() -> None:
+    try:
+        raw_cal = st.session_state.get(
+            "seasonal_calendar_df", _get_empty_seasonal_calendar()
+        )
+        default_cal = _normalize_calendar_df(raw_cal)
+
+        edited_cal = st.data_editor(
+            default_cal,
+            num_rows="dynamic",
+            width="stretch",
+            column_config={
+                "year": st.column_config.NumberColumn(
+                    "Year",
+                    min_value=2020,
+                    max_value=2035,
+                    step=1,
+                    format="%d",
+                    required=True,
+                ),
+                "seasonal_phase": st.column_config.SelectboxColumn(
+                    "Seasonal Phase", options=RAMADAN_PHASES, required=True
+                ),
+                "start_date": st.column_config.DateColumn(
+                    "Start Date", format="YYYY-MM-DD", required=True
+                ),
+                "end_date": st.column_config.DateColumn(
+                    "End Date", format="YYYY-MM-DD", required=True
+                ),
+                "manual_uplift_adj_pct": st.column_config.NumberColumn(
+                    "Manual Uplift Adj (e.g. 0.05 = +5%)",
+                    step=0.01,
+                    format="%.2f",
+                    default=0.0,
+                ),
+                "market_benchmark_note": st.column_config.TextColumn(
+                    "Market Benchmark Note"
+                ),
+            },
+            key="seasonal_cal_editor",
+        )
+        st.session_state["seasonal_calendar_df"] = edited_cal
+
+    except Exception as e:
+        st.error(f"Terjadi error pada bagian kalender musiman: {e}")
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("🔄 Refresh Bagian Ini", key="retry_cal_section"):
+                st.session_state.pop("seasonal_cal_editor", None)
+                st.rerun(scope="fragment")
+        with col2:
+            if st.button("🧹 Muat Ulang Tabel Kosong", key="reset_cal_data"):
+                st.session_state.pop("seasonal_cal_editor", None)
+                st.session_state["seasonal_calendar_df"] = _get_empty_seasonal_calendar()
+                st.rerun(scope="fragment")
+
+
 def render_tab_forecasting() -> None:
     st.subheader("2. Baseline & 4-Phase Ramadan Seasonal Forecasting Engine")
 
@@ -113,44 +198,10 @@ def render_tab_forecasting() -> None:
         "When `Double Day` or `Payday` falls inside a Ramadan phase, campaign uplift multiplies "
         "on top of the Ramadan-Adjusted Base rather than a Normal Day baseline."
     )
-    default_cal = st.session_state.get(
-        "seasonal_calendar_df",
-        pd.DataFrame(
-            columns=[
-                "year",
-                "seasonal_phase",
-                "start_date",
-                "end_date",
-                "manual_uplift_adj_pct",
-                "market_benchmark_note",
-            ]
-        ),
+    render_seasonal_calendar_section()
+    edited_cal = st.session_state.get(
+        "seasonal_calendar_df", _get_empty_seasonal_calendar()
     )
-    edited_cal = st.data_editor(
-        default_cal,
-        num_rows="dynamic",
-        width="stretch",
-        column_config={
-            "year": st.column_config.NumberColumn(
-                "Year", min_value=2020, max_value=2035, step=1, format="%d", required=True
-            ),
-            "seasonal_phase": st.column_config.SelectboxColumn(
-                "Seasonal Phase", options=RAMADAN_PHASES, required=True
-            ),
-            "start_date": st.column_config.DateColumn(
-                "Start Date", format="YYYY-MM-DD", required=True
-            ),
-            "end_date": st.column_config.DateColumn(
-                "End Date", format="YYYY-MM-DD", required=True
-            ),
-            "manual_uplift_adj_pct": st.column_config.NumberColumn(
-                "Manual Uplift Adj (e.g. 0.05 = +5%)", step=0.01, format="%.2f", default=0.0
-            ),
-            "market_benchmark_note": st.column_config.TextColumn("Market Benchmark Note"),
-        },
-        key="seasonal_cal_editor",
-    )
-    st.session_state["seasonal_calendar_df"] = edited_cal
 
     with st.expander("Advisory Open-Source Market Benchmark Assistant (`BR-09`)", expanded=False):
         st.caption(
