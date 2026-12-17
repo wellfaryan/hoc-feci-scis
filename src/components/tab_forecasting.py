@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 
 from src.business_logic.forecaster import generate_baseline_and_seasonal_forecast
+from src.utils.performance import track_performance
 from src.config.settings import (
     DEFAULT_FORECAST_ENGINE,
     DEFAULT_PAYDAY_END,
@@ -210,22 +211,40 @@ def render_tab_forecasting() -> None:
         )
         st.dataframe(get_advisory_market_benchmarks(), width="stretch")
 
-    if st.button("Run Baseline & Seasonal Forecast Engine", type="primary"):
-        with st.spinner("Running forecasting pipeline on active entities..."):
-            res = generate_baseline_and_seasonal_forecast(
-                df_active=df_active,
-                seasonal_calendar_df=edited_cal,
-                horizon_days=int(horizon_days),
-                training_window=training_window,
-                recency_weight=float(recency_weight),
-                payday_start=int(payday_start),
-                payday_end=int(payday_end),
-                batch_by_warehouse=bool(batch_by_warehouse),
-                engine_mode=engine_mode,
-                timesfm_context_length=int(timesfm_context_length),
-                timesfm_batch_size=int(timesfm_batch_size),
-                run_rolling_backtest=bool(run_rolling_backtest),
-            )
+        if st.button(
+        "Run Baseline & Seasonal Forecast Engine",
+        type="primary",
+    ):
+
+        with st.spinner(
+            "Running forecasting pipeline on active entities..."
+        ):
+
+            with track_performance(
+                f"forecast_execution | engine={engine_mode}"
+            ):
+
+                res = generate_baseline_and_seasonal_forecast(
+                    df_active=df_active,
+                    seasonal_calendar_df=edited_cal,
+                    horizon_days=int(horizon_days),
+                    training_window=training_window,
+                    recency_weight=float(recency_weight),
+                    payday_start=int(payday_start),
+                    payday_end=int(payday_end),
+                    batch_by_warehouse=bool(batch_by_warehouse),
+                    engine_mode=engine_mode,
+                    timesfm_context_length=int(
+                        timesfm_context_length
+                    ),
+                    timesfm_batch_size=int(
+                        timesfm_batch_size
+                    ),
+                    run_rolling_backtest=bool(
+                        run_rolling_backtest
+                    ),
+                )
+
             st.session_state["forecast_output"] = res
 
     res = st.session_state.get("forecast_output")
